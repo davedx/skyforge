@@ -2,6 +2,7 @@
 use eframe::egui;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -16,11 +17,51 @@ use std::collections::HashSet;
 
 const QUIET: Duration = Duration::from_millis(150);
 const MAX_DELAY: Duration = Duration::from_millis(500);
+/// Files listed per repository. When a tree has more, the deepest are omitted,
+/// so one huge folder cannot hide its siblings or the root's own files.
+const MAX_FILES: usize = 100_000;
+/// Bounds the work of a single scan in pathologically large trees.
+const MAX_VISITED: usize = 250_000;
 
 pub struct Snapshot {
     pub files: Vec<PathBuf>,
     pub directories: Vec<PathBuf>,
+    /// Built here rather than on the UI thread, which large trees would stall.
+    pub tree: FileNode,
     pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct FileNode {
+    pub path: PathBuf,
+    pub is_directory: bool,
+    pub children: BTreeMap<String, FileNode>,
+}
+
+impl FileNode {
+    pub fn build(root: &Path, files: &[PathBuf], directories: &[PathBuf]) -> Self {
+        let mut tree = Self::default();
+        for (path, is_directory) in files
+            .iter()
+            .map(|p| (p, false))
+            .chain(directories.iter().map(|p| (p, true)))
+        {
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let mut node = &mut tree;
+            let mut absolute = root.to_path_buf();
+            for component in relative.components() {
+                let name = component.as_os_str().to_string_lossy().into_owned();
+                absolute.push(&name);
+                node.is_directory = true;
+                node = node.children.entry(name).or_default();
+                node.path = absolute.clone();
+            }
+            node.is_directory |= is_directory;
+        }
+        tree
+    }
 }
 
 pub struct RepositoryWatch {
@@ -143,7 +184,7 @@ fn run(
         let mut directories = HashSet::new();
         let mut files = Vec::new();
         let mut visible_directories = Vec::new();
-        for entry in ignore::WalkBuilder::new(&root)
+        for (visited, entry) in ignore::WalkBuilder::new(&root)
             .hidden(false)
             .max_depth(Some(25))
             .filter_entry(|e| {
@@ -154,13 +195,17 @@ fn run(
             })
             .build()
             .filter_map(Result::ok)
+            .enumerate()
         {
             if stopped.load(Ordering::Relaxed) {
                 return;
             }
+            if visited == MAX_VISITED {
+                break;
+            }
             if entry.file_type().is_some_and(|kind| kind.is_dir()) {
                 if entry.path() != root {
-                    visible_directories.push(entry.path().to_owned());
+                    visible_directories.push((entry.depth(), entry.path().to_owned()));
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -168,12 +213,10 @@ fn run(
                     directories.insert(directory);
                 }
             } else if entry.file_type().is_some_and(|kind| kind.is_file()) {
-                files.push(entry.into_path());
-                if files.len() == 10000 {
-                    break;
-                }
+                files.push((entry.depth(), entry.into_path()));
             }
         }
+        let (files, visible_directories) = shallowest(files, visible_directories);
         #[cfg(not(target_os = "macos"))]
         {
             for directory in watched.difference(&directories) {
@@ -203,11 +246,11 @@ fn run(
                 let _ = trigger_rescan.try_send(());
             }
         }
-        files.sort_unstable();
-        visible_directories.sort_unstable();
+        let tree = FileNode::build(&root, &files, &visible_directories);
         *latest.lock().unwrap() = Some(Snapshot {
             files,
             directories: visible_directories,
+            tree,
             error: error.take(),
         });
         ctx.request_repaint();
@@ -224,6 +267,29 @@ fn run(
             }
         }
     }
+}
+
+/// Keeps at most `MAX_FILES` files, preferring shallow ones, and drops
+/// directories deeper than any kept file. Returns both lists sorted by path.
+fn shallowest(
+    mut files: Vec<(usize, PathBuf)>,
+    directories: Vec<(usize, PathBuf)>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut deepest = usize::MAX;
+    if files.len() > MAX_FILES {
+        files.select_nth_unstable_by(MAX_FILES - 1, |a, b| a.cmp(b));
+        files.truncate(MAX_FILES);
+        deepest = files.iter().map(|(depth, _)| *depth).max().unwrap_or(0);
+    }
+    let mut files: Vec<_> = files.into_iter().map(|(_, path)| path).collect();
+    let mut directories: Vec<_> = directories
+        .into_iter()
+        .filter(|(depth, _)| *depth < deepest)
+        .map(|(_, path)| path)
+        .collect();
+    files.sort_unstable();
+    directories.sort_unstable();
+    (files, directories)
 }
 
 #[cfg(test)]
@@ -281,6 +347,35 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("Expected {expected:?}, last snapshot: {last:?}");
+    }
+
+    #[test]
+    fn truncation_keeps_shallow_entries_from_after_a_huge_folder() {
+        let root = PathBuf::from("/project");
+        // Depth-first order: a huge vendored folder is walked before its siblings.
+        let mut files: Vec<_> = (0..MAX_FILES + 5)
+            .map(|i| (3, root.join(format!("huge/vendor/{i}.js"))))
+            .collect();
+        files.push((1, root.join("notes.docx")));
+        files.push((2, root.join("app/main.rs")));
+        let directories = vec![
+            (1, root.join("huge")),
+            (2, root.join("huge/vendor")),
+            (1, root.join("app")),
+            (3, root.join("huge/vendor/nested")),
+        ];
+        let (files, directories) = shallowest(files, directories);
+        assert_eq!(files.len(), MAX_FILES);
+        assert!(files.contains(&root.join("notes.docx")));
+        assert!(files.contains(&root.join("app/main.rs")));
+        assert_eq!(
+            directories,
+            [
+                root.join("app"),
+                root.join("huge"),
+                root.join("huge/vendor")
+            ]
+        );
     }
 
     #[test]

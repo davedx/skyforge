@@ -1,5 +1,6 @@
 use crate::{
     editor::{markdown_job, FileBuffer},
+    repository::FileNode,
     restart::RestartControl,
     runner::{self, AgentConfig, Envelope, Event, RunHandle},
     store::{Message, Mode, SearchHit, Store, ThinkerProject, Workstream},
@@ -24,39 +25,6 @@ fn application_data_directory(base: &Path) -> PathBuf {
     }
 }
 
-#[derive(Default)]
-struct FileNode {
-    path: PathBuf,
-    is_directory: bool,
-    children: BTreeMap<String, FileNode>,
-}
-
-impl FileNode {
-    fn build(root: &Path, files: &[PathBuf], directories: &[PathBuf]) -> Self {
-        let mut tree = Self::default();
-        for (path, is_directory) in files
-            .iter()
-            .map(|p| (p, false))
-            .chain(directories.iter().map(|p| (p, true)))
-        {
-            let Ok(relative) = path.strip_prefix(root) else {
-                continue;
-            };
-            let mut node = &mut tree;
-            let mut absolute = root.to_path_buf();
-            for component in relative.components() {
-                let name = component.as_os_str().to_string_lossy().into_owned();
-                absolute.push(&name);
-                node.is_directory = true;
-                node = node.children.entry(name).or_default();
-                node.path = absolute.clone();
-            }
-            node.is_directory |= is_directory;
-        }
-        tree
-    }
-}
-
 pub struct Skyforge {
     secops_open: bool,
     secops: crate::secops::SecOps,
@@ -76,8 +44,12 @@ pub struct Skyforge {
     files: Vec<PathBuf>,
     directories: Vec<PathBuf>,
     tree: FileNode,
+    /// Changes whenever `files` does, so per-frame views can cache results.
+    files_generation: u64,
     scanning: bool,
     file_query: String,
+    /// Sidebar matches for (query, files_generation).
+    file_matches: Option<(String, u64, Vec<PathBuf>)>,
     history: bool,
     query: String,
     project_filter: bool,
@@ -273,7 +245,9 @@ impl Skyforge {
             directories: vec![],
             tree: FileNode::default(),
             scanning: false,
+            files_generation: 0,
             file_query: String::new(),
+            file_matches: None,
             history: false,
             query: String::new(),
             project_filter: true,
@@ -649,6 +623,7 @@ impl Skyforge {
         self.files.clear();
         self.directories.clear();
         self.tree = FileNode::default();
+        self.files_generation += 1;
         self.scanning = true;
         self.repository_watch = Some(crate::repository::RepositoryWatch::new(
             root.to_owned(),
@@ -706,13 +681,10 @@ impl Skyforge {
                 }
             }
             if self.files != snapshot.files || self.directories != snapshot.directories {
-                self.tree = FileNode::build(
-                    Path::new(&self.tabs[self.active].project),
-                    &snapshot.files,
-                    &snapshot.directories,
-                );
+                self.tree = snapshot.tree;
                 self.files = snapshot.files;
                 self.directories = snapshot.directories;
+                self.files_generation += 1;
             }
             self.scanning = false;
             if let Some(error) = snapshot.error {
@@ -1455,6 +1427,7 @@ impl Skyforge {
             &self.files,
             &self.directories,
         );
+        self.files_generation += 1;
     }
 
     fn rename_file(&mut self, path: &Path, name: &str) -> Result<(), String> {
@@ -1502,6 +1475,7 @@ impl Skyforge {
         self.files.sort_unstable();
         self.files.dedup();
         self.tree = FileNode::build(root, &self.files, &self.directories);
+        self.files_generation += 1;
         if let Some(watch) = &self.repository_watch {
             watch.refresh();
         }
@@ -1557,6 +1531,7 @@ impl Skyforge {
         entries.sort_unstable();
         entries.dedup();
         self.tree = FileNode::build(root, &self.files, &self.directories);
+        self.files_generation += 1;
         self.file_query.clear();
         if let Some(watch) = &self.repository_watch {
             watch.refresh();
@@ -1892,13 +1867,26 @@ impl Skyforge {
                         &mut create,
                     );
                 } else {
-                    let query = self.file_query.to_lowercase();
-                    for path in self
-                        .files
-                        .iter()
-                        .filter(|p| p.to_string_lossy().to_lowercase().contains(&query))
-                        .take(200)
+                    if !self
+                        .file_matches
+                        .as_ref()
+                        .is_some_and(|(query, generation, _)| {
+                            *query == self.file_query && *generation == self.files_generation
+                        })
                     {
+                        let query = self.file_query.to_lowercase();
+                        let matches = self
+                            .files
+                            .iter()
+                            .filter(|p| p.to_string_lossy().to_lowercase().contains(&query))
+                            .take(200)
+                            .cloned()
+                            .collect();
+                        self.file_matches =
+                            Some((self.file_query.clone(), self.files_generation, matches));
+                    }
+                    let (_, _, matches) = self.file_matches.as_ref().unwrap();
+                    for path in matches {
                         let label = path
                             .strip_prefix(&self.tabs[self.active].project)
                             .unwrap_or(path)
@@ -3321,6 +3309,7 @@ impl Skyforge {
             ctx,
             Path::new(&self.tabs[self.active].project),
             &self.files,
+            self.files_generation,
             self.scanning,
         ) {
             self.open_file(path);

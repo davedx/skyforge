@@ -1,12 +1,17 @@
 use eframe::egui::{self, TextEdit};
 use std::path::{Path, PathBuf};
 
+/// Ranked (relative, absolute) paths for a query and files generation.
+type Ranked = (String, u64, Vec<(String, PathBuf)>);
+
 #[derive(Default)]
 pub struct QuickOpen {
     pub open: bool,
     focus: bool,
     query: String,
     selected: usize,
+    /// Large repositories are ranked once per keystroke rather than per frame.
+    matches: Option<Ranked>,
 }
 
 impl QuickOpen {
@@ -24,6 +29,7 @@ impl QuickOpen {
         ctx: &egui::Context,
         root: &Path,
         files: &[PathBuf],
+        generation: u64,
         scanning: bool,
     ) -> Option<PathBuf> {
         if !self.open {
@@ -60,7 +66,18 @@ impl QuickOpen {
             if input.changed() {
                 self.selected = 0;
             }
-            let matches = ranked_paths(root, files, &self.query);
+            if !self
+                .matches
+                .as_ref()
+                .is_some_and(|(query, cached, _)| *query == self.query && *cached == generation)
+            {
+                let ranked = ranked_paths(root, files, &self.query)
+                    .into_iter()
+                    .map(|(_, relative, path)| (relative, path.clone()))
+                    .collect();
+                self.matches = Some((self.query.clone(), generation, ranked));
+            }
+            let (_, _, matches) = self.matches.as_ref().unwrap();
             self.selected = self.selected.min(matches.len().saturating_sub(1));
             if up {
                 self.selected = self.selected.saturating_sub(1);
@@ -83,13 +100,13 @@ impl QuickOpen {
                 .id_salt("quick_open_results")
                 .max_height((ctx.screen_rect().height() * 0.55).max(100.0))
                 .show(ui, |ui| {
-                    for (index, (_, relative, path)) in matches.iter().enumerate() {
+                    for (index, (relative, path)) in matches.iter().enumerate() {
                         let row = ui.selectable_label(index == self.selected, relative);
                         if index == self.selected && (up || down || input.changed()) {
                             row.scroll_to_me(Some(egui::Align::Center));
                         }
                         if row.clicked() || (enter && index == self.selected) {
-                            chosen = Some((*path).clone());
+                            chosen = Some(path.clone());
                         }
                     }
                 });
